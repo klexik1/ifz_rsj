@@ -15,7 +15,7 @@ export const AuthorDocuments = (() => {
     }
     return ~crc;
   }
-  function zip(entries) {
+  function zip(entries, type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
     const files = [];
     const directory = [];
     let offset = 0;
@@ -25,10 +25,10 @@ export const AuthorDocuments = (() => {
       const bytes = encoder.encode(content);
       const crc = crc32(bytes);
       const local = header(30, 0x04034b50);
-      local.short(4, 20); local.short(12, 33); local.long(14, crc);
+      local.short(4, 20); local.short(6, 0x800); local.short(12, 33); local.long(14, crc);
       local.long(18, bytes.length); local.long(22, bytes.length); local.short(26, name.length);
       const central = header(46, 0x02014b50);
-      central.short(4, 20); central.short(6, 20); central.short(14, 33); central.long(16, crc);
+      central.short(4, 20); central.short(6, 20); central.short(8, 0x800); central.short(14, 33); central.long(16, crc);
       central.long(20, bytes.length); central.long(24, bytes.length); central.short(28, name.length); central.long(42, offset);
       files.push(local.buffer, name, bytes);
       directory.push(central.buffer, name);
@@ -37,7 +37,7 @@ export const AuthorDocuments = (() => {
     }
     const end = header(22, 0x06054b50);
     end.short(8, entries.length); end.short(10, entries.length); end.long(12, indexSize); end.long(16, offset);
-    return new Blob([...files, ...directory, end.buffer], {type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'});
+    return new Blob([...files, ...directory, end.buffer], {type});
   }
   function contract(article, author) {
     const paragraphs = ['Лицензионный договор · учебный образец', `Автор: ${author.surname} ${author.given}`, `Статья: ${article.title}`, `Номер заявки: ${article.id}`, `Дата: ${new Date(article.submittedAt || Date.now()).toLocaleDateString('ru-RU')}`, 'Учебный документ для демонстрации скачивания и загрузки. Юридической силы не имеет.', 'Подпись автора: __________________'];
@@ -57,6 +57,24 @@ export const AuthorDocuments = (() => {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   function articleXml(article) {
+    const journal = article.journal || {};
+    const publication = article.publication || {};
+    const element = (tag, value, attributes = '') => value ? '<'+tag+attributes+'>'+xml(value)+'</'+tag+'>' : '';
+    const dateElements = value => {
+      if (!/^\d{4}-\d{2}-\d{2}/.test(value || '')) return '';
+      const [year, month, day] = value.slice(0,10).split('-');
+      return element('day',day)+element('month',month)+element('year',year);
+    };
+    const received = dateElements(article.submitted);
+    const accepted = dateElements(article.accepted);
+    const history = received || accepted ? '<history>'+(received?'<date date-type="received">'+received+'</date>':'')+
+      (accepted?'<date date-type="accepted">'+accepted+'</date>':'')+'</history>' : '';
+    const issue = article.issue;
+    const issueFields = issue ? '<pub-date publication-format="electronic">'+dateElements(issue.date)+'</pub-date>'+
+      element('volume',issue.volume)+element('issue',issue.number) : '';
+    const journalTitle = journal.titleRu || journal.titleEn ?
+      '<journal-title-group>'+element('journal-title',journal.titleRu)+element('trans-title',journal.titleEn,' xml:lang="en"')+'</journal-title-group>' : '';
+    const type = {'Научная статья':'research-article','Обзор':'review-article','Краткое сообщение':'brief-report'}[article.kind] || 'research-article';
     const lists = [['ru', 'keywords', 'references'], ['en', 'keywordsEn', 'referencesEn']];
     const keywords = lists.map(([lang, key]) => `<kwd-group xml:lang="${lang}">${article[key].split(',').map(word => `<kwd>${xml(word.trim())}</kwd>`).join('')}</kwd-group>`).join('');
     const references = lists.map(([lang, , key]) => `<ref-list xml:lang="${lang}">${article[key].split(/\r?\n/).filter(line => line.trim()).map(line => `<ref><mixed-citation>${xml(line)}</mixed-citation></ref>`).join('')}</ref-list>`).join('');
@@ -69,13 +87,16 @@ export const AuthorDocuments = (() => {
       return `<contrib contrib-type="author">${names}<email>${xml(author.email)}</email>${affiliations}</contrib>`;
     }).join('');
     return `<?xml version="1.0" encoding="UTF-8"?>
-<article dtd-version="1.3" article-type="research-article" xml:lang="ru">
-  <front><journal-meta><journal-title-group><journal-title>НИР</journal-title></journal-title-group></journal-meta>
-    <article-meta><article-id pub-id-type="publisher-id">${xml(article.id)}</article-id>
+<article dtd-version="${xml(journal.jats || '1.3')}" article-type="${xml(type)}" xml:lang="ru">
+  <front><journal-meta>${journalTitle}${element('issn',journal.issn,' publication-format="print"')}${element('issn',journal.eissn,' publication-format="electronic"')}</journal-meta>
+    <article-meta><article-id pub-id-type="publisher-id">${xml(article.id)}</article-id>${element('article-id',publication.doi,' pub-id-type="doi"')}${element('article-id',publication.edn,' pub-id-type="other"')}
       <title-group><article-title>${xml(article.title)}</article-title><trans-title-group xml:lang="en"><trans-title>${xml(article.titleEn)}</trans-title></trans-title-group></title-group>
-      <contrib-group>${authors}</contrib-group><abstract><p>${xml(article.abstract)}</p></abstract><trans-abstract xml:lang="en"><p>${xml(article.abstractEn)}</p></trans-abstract>${keywords}
+      <contrib-group>${authors}</contrib-group>${issueFields}${element('fpage',publication.firstPage)}${element('lpage',publication.lastPage)}
+      ${history}${journal.license?'<permissions><license>'+element('license-p',journal.license)+'</license></permissions>':''}
+      ${publication.url?'<self-uri xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="'+xml(publication.url)+'"/>':''}
+      <abstract><p>${xml(article.abstract)}</p></abstract><trans-abstract xml:lang="en"><p>${xml(article.abstractEn)}</p></trans-abstract>${keywords}
     </article-meta></front><back>${references}</back>
 </article>`;
   }
-  return {contract, download, articleXml};
+  return {contract, download, articleXml, archive: entries => zip(entries, 'application/zip')};
 })();

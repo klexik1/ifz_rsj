@@ -1,37 +1,20 @@
-import { useId as ReactId, useState, type ReactNode } from 'react'
+import { Fragment, lazy, Suspense, useId as ReactId, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Provider, useDispatch, useSelector } from 'react-redux'
 import { HashRouter, Link, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
 import {
-  attach, classifiers, consentDescriptions, consentLabels, directory, download, fromProfile, httpUrl,
-  kinds, newAffiliation, newArticle, newAuthor, openAttachment, save, store, topics, validate,
-  type Article, type Attachment, type Author, type State,
+  articleStatuses, attach, classificationCodes, classifierKeys, classifiers, consentDescriptions, consentLabels, directory, download, emptyAuthorProfile, fromProfile, httpUrl,
+  kinds, loadAuthorProfile, newAffiliation, newArticle, newAuthor, openAttachment, save, saveAuthorProfile,
+  store, topics, validate, validateAuthor, validateClassifiers, type Article, type Attachment, type Author, type AuthorProfile, type State,
 } from './data'
 import { AuthorDocuments } from './documents'
+import { articleCode as code, articleXml, authorName as names, formatDate as date, isAccepted, isFinal, revisionDeadline, roles } from './editorial-data'
+import { Field } from './ui'
 import './style.css'
 
 const steps = ['О статье', 'Авторы', 'Литература', 'Материалы', 'Согласия', 'Предпросмотр']
-const names = (a: Author) => [a.surname, a.given, a.patronymic].filter(Boolean).join(' ')
-const date = (value: string) => new Date(value).toLocaleDateString('ru-RU')
-const code = (a: Article) => a.id.startsWith('example') ? (a.id.endsWith('accepted') ? 'НИР-002' : 'НИР-001') : 'НИР-' + a.id.slice(0,8).toUpperCase()
 const errorText = (error: unknown) => error instanceof Error ? error.message : 'Не удалось выполнить действие.'
-
-function Field({label, value, onChange, required, error, area, type = 'text', max, options, suggestions, hint}: {
-  label:string; value:string; onChange:(s:string)=>void; required?:boolean; error?:string; area?:boolean;
-  type?:string; max?:number; options?:string[]; suggestions?:string[]; hint?:string
-}) {
-  const id = ReactId()
-  const props = {id, value, onChange:(e:React.ChangeEvent<HTMLInputElement|HTMLTextAreaElement|HTMLSelectElement>) => onChange(e.currentTarget.value),
-    'aria-required':required, 'aria-invalid':!!error, 'aria-describedby':error || hint ? id + '-help' : undefined}
-  return <div className="field">
-    <label htmlFor={id}>{label}{required && <span aria-hidden="true"> *</span>}</label>
-    {options ? <select {...props}><option value="">Выберите</option>{options.map(x=><option key={x}>{x}</option>)}</select>
-      : area ? <textarea {...props} rows={4} maxLength={max}/>
-      : <input {...props} type={type} maxLength={max} list={suggestions ? id + '-options' : undefined}/>}
-    {suggestions && <datalist id={id + '-options'}>{suggestions.map(x=><option key={x} value={x}/>)}</datalist>}
-    {(error || hint) && <small id={id + '-help'} className={error ? 'error' : 'muted'}>{error || hint}</small>}
-  </div>
-}
+const StaffWorkspace = lazy(async()=>({default:(await import('./editorial')).StaffWorkspace}))
 
 function Upload({label, value, onChange, accept, multiple, required, hint, error}: {
   label:string; value:Attachment[]; onChange:(files:Attachment[])=>void; accept?:string; multiple?:boolean;
@@ -71,10 +54,11 @@ function Dashboard() {
   const [filter, setFilter] = useState('Все')
   const [search, setSearch] = useState('')
   const shown = articles.filter(a=>(filter==='Все'||a.status===filter) && (a.title+' '+code(a)).toLowerCase().includes(search.trim().toLowerCase()))
+  const statuses = ['Все',...articleStatuses.filter(status=>['Черновик','Подана','На доработке','Принята'].includes(status) || articles.some(article=>article.status===status))]
   return <>
     <div className="page-title"><div><h1>Мои статьи</h1><p className="muted">Черновики, поданные рукописи и решения редакции.</p></div><Link className="button primary" to="/new">Подать статью</Link></div>
     <div className="panel">
-      <div className="tabs" aria-label="Фильтр по статусу">{['Все','Черновик','Подана','На доработке','Принята'].map(x=><button key={x} aria-pressed={filter===x} onClick={()=>setFilter(x)}>{x==='Черновик'?'Черновики':x} <span>{articles.filter(a=>x==='Все'||a.status===x).length}</span></button>)}</div>
+      <div className="tabs" aria-label="Фильтр по статусу">{statuses.map(x=><button key={x} aria-pressed={filter===x} onClick={()=>setFilter(x)}>{x==='Черновик'?'Черновики':x} <span>{articles.filter(a=>x==='Все'||a.status===x).length}</span></button>)}</div>
       <div className="search"><Field label="Поиск по названию или номеру" value={search} onChange={setSearch} type="search"/></div>
       {shown.length ? <ul className="article-list">{shown.map(a=><li key={a.id}><div><small className="muted">{code(a)} · {date(a.updated)}</small><Link className="article-name" to={a.status==='Черновик'?'/edit/'+a.id:'/article/'+a.id}>{a.title || 'Черновик без названия'}</Link></div><span className="status">{a.status}</span></li>)}</ul> : <p className="empty">По выбранным условиям статей нет.</p>}
     </div>
@@ -93,8 +77,72 @@ function DirectoryPicker({onAdd, used}: {onAdd:(a:Author)=>void; used:string[]})
 const nameFields = [
   ['surname','Фамилия'],['given','Имя'],['patronymic','Отчество'],
 ] as const
-const extraAuthorFields = [['position','Должность'],['degree','Учёная степень'],['title','Учёное звание'],['contribution','Вклад в статью']] as const
+const professionalFields = [['position','Должность'],['degree','Учёная степень'],['title','Учёное звание']] as const
 const affFields = [['organization','Организация на русском'],['organizationEn','Организация на английском'],['city','Город'],['country','Страна'],['ror','ROR']] as const
+
+function AuthorFields({author, prefix, errors, update, correspondence, children}: {
+  author:AuthorProfile; prefix:string; errors:Record<string,string>; update:(fields:Partial<AuthorProfile>)=>void
+  correspondence?:{checked:boolean; choose:()=>void}; children?:ReactNode
+}) {
+  const required = correspondence !== undefined
+  return <>
+    <div className="grid author-name">{nameFields.map(([key,label])=><Field key={key} label={label} value={author[key]} onChange={value=>update({[key]:value})} required={required && key!=='patronymic'} error={errors[prefix+'-'+key]}/>)}</div>
+    <div className="author-contact">
+      {correspondence && <label className="choice"><input type="radio" name="corresponding" checked={correspondence.checked} onChange={correspondence.choose}/> Корреспондирующий автор</label>}
+      <div className="grid">
+        <Field label="Email" type="email" value={author.email} onChange={email=>update({email})} required={correspondence?.checked} error={errors[prefix+'-email']}/>
+        <Field label="ORCID" value={author.orcid} onChange={orcid=>update({orcid})} error={errors[prefix+'-orcid']}/>
+      </div>
+    </div>
+    <div className="author-organizations">
+      <h4>Аффилиации</h4>
+      {author.affiliations.map((aff,i)=><div className="affiliation" key={i}>
+        <div className="grid">{affFields.map(([key,label])=><Field key={key} label={label} value={aff[key]} required={required && key!=='ror'} onChange={value=>update({affiliations:author.affiliations.map((x,j)=>j===i?{...x,[key]:value}:x)})} error={errors[prefix+'-aff-'+i+'-'+key]}/>)}</div>
+        {author.affiliations.length>1 && <button type="button" onClick={()=>update({affiliations:author.affiliations.filter((_,j)=>i!==j)})}>Убрать организацию</button>}
+      </div>)}
+      <button type="button" onClick={()=>update({affiliations:[...author.affiliations,newAffiliation()]})}>Добавить организацию</button>
+    </div>
+    <div className="grid author-professional">
+      {professionalFields.map(([key,label])=><Field key={key} label={label} value={author[key]} onChange={value=>update({[key]:value})}/>)}
+      {children}
+    </div>
+  </>
+}
+
+function AuthorProfilePage() {
+  const [profile,setProfile] = useState(()=>loadAuthorProfile() ?? emptyAuthorProfile())
+  const [errors,setErrors] = useState<Record<string,string>>({})
+  const [saved,setSaved] = useState(false)
+  const [problem,setProblem] = useState('')
+  const update = (fields:Partial<AuthorProfile>) => {
+    setProfile(current=>({...current,...fields}))
+    setSaved(false)
+  }
+  return <>
+    <div className="page-title"><div><h1>Профиль автора</h1><p className="muted">Эти данные подставляются на шаге «Авторы» при создании статьи.</p></div></div>
+    <form className="panel article-content profile-panel" noValidate onSubmit={event=>{
+      event.preventDefault()
+      const issues = validateAuthor(profile,'profile')
+      setErrors(issues)
+      setProblem('')
+      if (Object.keys(issues).length) return
+      try {
+        saveAuthorProfile(profile)
+        setSaved(true)
+      } catch {
+        setProblem('Не удалось сохранить профиль в браузере.')
+      }
+    }}>
+      <AuthorFields author={profile} prefix="profile" errors={errors} update={update}/>
+      <div className="inline actions">
+        <button type="submit" className="primary">Сохранить профиль</button>
+        {saved && <small role="status">Профиль сохранён.</small>}
+        {Object.keys(errors).length>0 && <small className="error" role="alert">Проверьте отмеченные поля.</small>}
+        {problem && <small className="error" role="alert">{problem}</small>}
+      </div>
+    </form>
+  </>
+}
 
 function AuthorCard({a, index, count, corresponding, errors, update, choose, remove}:{
   a:Author; index:number; count:number; corresponding:boolean; errors:Record<string,string>;
@@ -107,24 +155,10 @@ function AuthorCard({a, index, count, corresponding, errors, update, choose, rem
       {count>1 && <button className="author-remove" type="button" onClick={remove}>Убрать автора</button>}
     </div>
     <div className="author-card-body">
-    {a.profileId && <small className="muted">Из профиля. Правки применяются к этой статье.</small>}
-    <div className="grid author-name">{nameFields.map(([key,label])=><Field key={key} label={label} value={a[key]} onChange={value=>update({[key]:value})} required={key!=='patronymic'} error={errors['author-'+index+'-'+key]}/>)}</div>
-    <div className="author-contact">
-      <label className="choice"><input type="radio" name="corresponding" checked={corresponding} onChange={choose}/> Корреспондирующий автор</label>
-      <div className="grid">
-        <Field label="Email" type="email" value={a.email} onChange={email=>update({email})} required={corresponding} error={errors['author-'+index+'-email']}/>
-        <Field label="ORCID" value={a.orcid} onChange={orcid=>update({orcid})} error={errors['author-'+index+'-orcid']}/>
-      </div>
-    </div>
-    <div className="author-organizations">
-    <h4>Аффилиации</h4>
-    {a.affiliations.map((aff,i)=><div className="affiliation" key={i}><div className="grid">{affFields.map(([key,label])=><Field key={key} label={label} value={aff[key]} required={key!=='ror'} onChange={value=>update({affiliations:a.affiliations.map((x,j)=>j===i?{...x,[key]:value}:x)})} error={errors['author-'+index+'-aff-'+i+'-'+key]}/>)}</div>
-      {a.affiliations.length>1 && <button type="button" onClick={()=>update({affiliations:a.affiliations.filter((_,j)=>i!==j)})}>Убрать организацию</button>}</div>)}
-    <button type="button" onClick={()=>update({affiliations:[...a.affiliations,newAffiliation()]})}>Добавить организацию</button>
-    </div>
-    <div className="grid author-professional">
-      {extraAuthorFields.map(([key,label])=><Field key={key} label={label} value={a[key]} onChange={value=>update({[key]:value})}/>)}
-    </div>
+      {a.profileId && <small className="muted">Из профиля. Правки применяются к этой статье.</small>}
+      <AuthorFields author={a} prefix={'author-'+index} errors={errors} update={update} correspondence={{checked:corresponding,choose}}>
+        <Field label="Вклад в статью" value={a.contribution} onChange={contribution=>update({contribution})}/>
+      </AuthorFields>
     </div>
   </section>
 }
@@ -137,11 +171,13 @@ function Agreements({author, active, onChange}: {author:Author; active:boolean; 
 }
 
 function Summary({a, jump}: {a:Article; jump?:(step:number)=>void}) {
-  const optional = [a.vak,a.udc,a.grnti].filter(Boolean)
+  const codes = classificationCodes(a)
   const url = httpUrl.safeParse(a.url.trim()).success ? a.url.trim() : ''
   const box = (title:string, index:number, content:ReactNode) => <section className="summary-box"><div className="inline spread"><h3>{title}</h3>{jump && <button type="button" onClick={()=>jump(index)}>Изменить</button>}</div>{content}</section>
   return <>
-    {box('О статье', 0, <><p className="muted">{[a.kind,a.topic].filter(Boolean).join(' · ')}</p><b>{a.title || 'Без названия'}</b><p lang="en">{a.titleEn}</p><dl><dt>Аннотация</dt><dd>{a.abstract || '—'}</dd><dt>Abstract</dt><dd lang="en">{a.abstractEn || '—'}</dd><dt>Ключевые слова / Keywords</dt><dd>{a.keywords || '—'} / {a.keywordsEn || '—'}</dd>{optional.length>0 && <><dt>Классификаторы</dt><dd>{optional.join(' · ')}</dd></>}{a.funding && <><dt>Финансирование</dt><dd>{a.funding==='yes'? [a.funder,a.grant].filter(Boolean).join(' · '):'Нет'}</dd></>}{a.acknowledgements && <><dt>Благодарности</dt><dd>{a.acknowledgements}</dd></>}</dl></>)}
+    {box('О статье', 0, <><p className="muted">{[a.kind,a.topic].filter(Boolean).join(' · ')}</p><b>{a.title || 'Без названия'}</b><p lang="en">{a.titleEn}</p><dl><dt>Аннотация</dt><dd>{a.abstract || '—'}</dd><dt>Abstract</dt><dd lang="en">{a.abstractEn || '—'}</dd><dt>Ключевые слова / Keywords</dt><dd>{a.keywords || '—'} / {a.keywordsEn || '—'}</dd>
+      {classifierKeys.filter(key=>codes[key]).map(key=><Fragment key={key}><dt>{classifiers[key].label}</dt><dd>{codes[key]}</dd></Fragment>)}
+      {a.funding && <><dt>Финансирование</dt><dd>{a.funding==='yes'? [a.funder,a.grant].filter(Boolean).join(' · '):'Нет'}</dd></>}{a.acknowledgements && <><dt>Благодарности</dt><dd>{a.acknowledgements}</dd></>}</dl></>)}
     {box('Авторы', 1, <ol>{a.authors.map(author=><li key={author.id}><b>{names(author) || 'Без имени'}</b>{author.id===a.corresponding && ' · корреспондирующий автор'}<small>{author.affiliations.map(x=>[x.organization,x.city,x.country].filter(Boolean).join(', ')).filter(Boolean).join(' · ')}</small>{author.orcid && <small>ORCID {author.orcid}</small>}</li>)}</ol>)}
     {box('Литература', 2, <div className="grid"><div><b>На русском</b><p className="pre">{a.references || '—'}</p></div><div lang="en"><b>In English</b><p className="pre">{a.referencesEn || '—'}</p></div></div>)}
     {box('Материалы',3,<><p>Рукопись: {a.source==='link' ? url ? <a href={url} target="_blank" rel="noreferrer">{url}</a> : '—' : a.manuscript?.name || '—'}</p><p>Рисунки: {a.figures.map(f=>f.name).join(', ') || '—'}</p><p>Каталоги: {a.catalogs.map(f=>f.name).join(', ') || '—'}</p>{a.extras.length>0 && <p>Приложения: {a.extras.map(f=>f.name).join(', ')}</p>}{a.comment && <p className="pre">Комментарий редакции: {a.comment}</p>}</>)}
@@ -157,6 +193,8 @@ function Wizard({initial}: {initial:Article}) {
   const [notice,setNotice] = useState(route.state?.step !== undefined ? 'Черновик сохранён.' : '')
   const dispatch = useDispatch()
   const navigate = useNavigate()
+  const stored = useSelector((state:State)=>state.articles.find(article=>article.id===initial.id))
+  const [reply,setReply] = useState('')
   const patch = (fields:Partial<Article>) => set(current=>({...current,...fields}))
   const authorUpdate = (id:string, fields:Partial<Author>) => set(current=>({...current,authors:current.authors.map(author=>author.id===id?{...author,...fields}:author)}))
   const add = (author:Author) => set(current=>({...current,authors:[...current.authors,author]}))
@@ -167,21 +205,27 @@ function Wizard({initial}: {initial:Article}) {
   const next = () => {
     const errors = validate(a,step)
     if (Object.keys(errors).length) { setIssues(errors); return }
+    if (step===0) patch(classificationCodes(a))
     go(step+1)
   }
   const persist = (submit = false) => {
+    const codes = classificationCodes(a)
     if (submit) {
       for (let index=0; index<5; index++) {
         const errors = validate(a,index)
         if (Object.keys(errors).length) { go(index,errors); return }
       }
+    } else {
+      const classifierErrors = validateClassifiers(codes)
+      if (Object.keys(classifierErrors).length) { go(0,classifierErrors); return }
     }
     const now = new Date().toISOString()
-    const draft = {...a, updated:now}
+    const latest = store.getState().articles.find(article=>article.id===a.id)
+    const draft = {...a,...codes,messages:latest?.messages ?? a.messages,editorial:latest?.editorial ?? a.editorial,updated:now}
     try {
       dispatch(save(submit ? {...draft,status:'Подана',submitted:now} : draft))
       if (submit) navigate('/article/'+a.id, {state:{submitted:true}})
-      else { setNotice('Черновик сохранён.'); if (route.pathname==='/new') navigate('/edit/'+a.id, {replace:true,state:{step}}) }
+      else { patch(codes); setNotice('Черновик сохранён.'); if (route.pathname==='/new') navigate('/edit/'+a.id, {replace:true,state:{step}}) }
     } catch (error) { setNotice(errorText(error)) }
   }
   const field = (key: keyof Pick<Article,'title'|'titleEn'|'abstract'|'abstractEn'|'keywords'|'keywordsEn'|'kind'|'topic'|'vak'|'udc'|'grnti'|'funder'|'grant'|'acknowledgements'|'references'|'referencesEn'|'url'|'comment'>, label:string,
@@ -190,6 +234,17 @@ function Wizard({initial}: {initial:Article}) {
   return <>
     <Link className="back" to="/">Мои статьи</Link>
     <div className="page-title"><div><h1>{initial.title?'Черновик статьи':'Новая статья'}</h1><p className="muted">Шаг {step+1} из {steps.length}</p></div><button onClick={()=>persist()}>Сохранить черновик</button></div>
+    {stored && (stored.messages.length>0 || stored.editorial?.editorId) && <details>
+      <summary>Переписка с редакцией</summary>
+      {stored.messages.map((entry,index)=><div className="inset" key={index}><b>{entry.sender}</b><p className="pre">{entry.body}</p></div>)}
+      <Field label="Сообщение редакции" value={reply} onChange={setReply} area max={5000}/>
+      <button className="primary" disabled={!reply.trim()} onClick={()=>{
+        const current = store.getState().articles.find(article=>article.id===stored.id)
+        if (!current || !reply.trim()) return
+        dispatch(save({...current,messages:[...current.messages,{sender:'Автор',body:reply.trim()}]}))
+        setReply('')
+      }}>Отправить сообщение</button>
+    </details>}
     <div className="wizard">
       <nav className="steps" aria-label="Этапы подачи">{steps.map((label,i)=><button key={label} type="button" aria-current={i===step?'step':undefined} onClick={()=>go(i)}><span>{i+1}</span>{label}</button>)}</nav>
       <div className="panel wizard-panel">
@@ -199,7 +254,7 @@ function Wizard({initial}: {initial:Article}) {
           <div className="grid">{field('kind','Тип статьи',{required:true,options:kinds})}{field('topic','Тема статьи',{required:true,options:topics})}</div>
           <div className="grid">{field('title','Название на русском',{required:true,max:500})}{field('titleEn','Название на английском',{required:true,max:500})}{field('abstract','Аннотация на русском',{required:true,area:true,max:3000})}{field('abstractEn','Аннотация на английском',{required:true,area:true,max:3000})}{field('keywords','Ключевые слова на русском',{required:true,hint:'Укажите через запятую.'})}{field('keywordsEn','Ключевые слова на английском',{required:true,hint:'Число слов должно совпадать.'})}</div>
           <div className="article-metadata">
-            <div className="grid">{field('vak','Специальность ВАК',{suggestions:classifiers.vak,hint:'Примеры кодов. Можно ввести свой.'})}{field('udc','УДК',{suggestions:classifiers.udc})}{field('grnti','ГРНТИ',{suggestions:classifiers.grnti})}</div>
+            <div className="grid">{classifierKeys.map(key=><Fragment key={key}>{field(key,classifiers[key].label,{suggestions:classifiers[key].examples})}</Fragment>)}</div>
             <label className="field">Финансирование<select value={a.funding} onChange={e=>patch({funding:e.target.value})}><option value="">Не указано</option><option value="none">Финансирования не было</option><option value="yes">Было финансирование</option></select></label>
             {a.funding==='yes' && <div className="grid">{field('funder','Финансирующая организация',{required:true})}{field('grant','Номер гранта')}</div>}
             {field('acknowledgements','Благодарности',{area:true})}
@@ -247,46 +302,53 @@ function ArticlePage({article}: {article:Article}) {
   const [reply,setReply] = useState(article.reply||'')
   const [revision,setRevision] = useState(article.revision)
   const [notice,setNotice] = useState('')
+  const journal = useSelector((state:State)=>state.journal)
   const dispatch=useDispatch()
   const update = (value:Partial<Article>) => dispatch(save({...article,...value,updated:new Date().toISOString()}))
-  const tabs=['Обзор','Согласия и договоры','Переписка',...(article.status==='На доработке'?['Доработка']:[]),...(article.status==='Принята'?['Решение и XML']:[])]
+  const accepted = isAccepted(article)
+  const final = isFinal(article)
+  const revisionMessage = [...article.messages].reverse().find(entry=>entry.sender==='Редакция')?.body
+  const deadline = revisionDeadline(article.editorial?.revision?.due)
+  const tabs=['Обзор','Согласия и договоры','Переписка',...(article.status==='На доработке'?['Доработка']:[]),...(accepted?['Решение и XML']:[])]
   const send = () => {
-    if (!message.trim()) return
-    update({messages:[...article.messages,{sender:'Автор',body:(request?'Запрос на отзыв: ':'')+message.trim()}]})
+    const text = message.trim()
+    if (!request && !text) return
+    const body = request?['Запрос на отзыв',text].filter(Boolean).join(': '):text
+    update({messages:[...article.messages,{sender:'Автор',body}]})
     setMessage('');setRequest(false)
   }
   return <>
     <Link className="back" to="/">Мои статьи</Link>
     <div className="page-title"><div><small className="muted">{code(article)}</small><h1>{article.title || 'Статья'}</h1></div><span className="status">{article.status}</span></div>
-    {article.status==='Подана' && article.messages.length===0 && <p className="inset">Демонстрационная заявка сохранена в этом браузере.</p>}
     <div className="panel">
       <div className="tabs" aria-label="Разделы статьи">{tabs.map(label=><button key={label} onClick={()=>{setTab(label);setNotice('')}} aria-pressed={label===tab}>{label}</button>)}</div>
       <div className="article-content">
         {tab==='Обзор' && <Summary a={article}/>}
         {tab==='Согласия и договоры' && <>
-          <p className="muted">В демо можно показать отдельное подтверждение от лица каждого автора.</p>
           {article.authors.map((author,index)=><div key={author.id} className="summary-box">
-            <Agreements author={author} active onChange={(i,value)=>update({authors:article.authors.map(x=>x.id===author.id?{...x,consents:x.consents.map((v,j)=>i===j?value:v)}:x)})}/>
-            <button onClick={()=>AuthorDocuments.download(AuthorDocuments.contract({...article,id:code(article),submittedAt:article.submitted},author),code(article)+'-договор-'+(index+1)+'.docx')}>Скачать учебный DOCX</button>
-            <Upload label="Подписанный договор" accept=".docx" value={author.contract?[author.contract]:[]} onChange={files=>update({authors:article.authors.map(x=>x.id===author.id?{...x,contract:files[0]}:x)})} hint="Загруженный договор проверяется редакцией вручную."/>
+            {!final ? <Agreements author={author} active onChange={(i,value)=>update({authors:article.authors.map(x=>x.id===author.id?{...x,consents:x.consents.map((v,j)=>i===j?value:v)}:x)})}/>
+              : <h3>{names(author) || 'Автор'}</h3>}
+            <button onClick={()=>AuthorDocuments.download(AuthorDocuments.contract({...article,id:code(article),submittedAt:article.submitted},author),code(article)+'-договор-'+(index+1)+'.docx')}>Скачать договор DOCX</button>
+            {!final && <Upload label="Подписанный договор" accept=".docx" value={author.contract?[author.contract]:[]} onChange={files=>update({authors:article.authors.map(x=>x.id===author.id?{...x,contract:files[0]}:x)})} hint="Загруженный договор проверяется редакцией вручную."/>}
           </div>)}
         </>}
         {tab==='Переписка' && <>
           <h2>Автор и редакция</h2>
           {article.messages.length===0 && <p className="muted">Сообщений пока нет.</p>}
           {article.messages.map((entry,i)=><article className="inset" key={i}><b>{entry.sender}</b><p className="pre">{entry.body}</p></article>)}
-          <Field label={request?'Причина запроса на отзыв':'Сообщение'} area value={message} onChange={setMessage}/>
-          <div className="inline"><button className="primary" disabled={!message.trim()} onClick={send}>{request?'Сохранить запрос в демо':'Сохранить сообщение в демо'}</button>
-          {article.status!=='Принята' && <button onClick={()=>setRequest(value=>!value)}>{request?'Назад к сообщению':'Запросить отзыв'}</button>}</div>
+          {!final && <><Field label={request?'Причина запроса на отзыв':'Сообщение'} area value={message} onChange={setMessage}/>
+            <div className="inline"><button className="primary" disabled={!request && !message.trim()} onClick={send}>{request?'Отправить запрос':'Отправить сообщение'}</button>
+            <button onClick={()=>setRequest(value=>!value)}>{request?'Назад к сообщению':'Запросить отзыв'}</button></div></>}
         </>}
         {tab==='Доработка' && <>
           <h2>Ответ на замечание</h2>
-          <div className="inset">{article.messages.find(x=>x.sender==='Редакция')?.body}</div>
+          {deadline && !revisionMessage?.includes(deadline) && <p>{deadline}</p>}
+          {revisionMessage && <p className="inset pre">{revisionMessage}</p>}
           <Field required area label="Ответ автора" value={reply} onChange={setReply}/>
           <Upload required label="Исправленная рукопись" accept=".pdf,.docx" value={revision?[revision]:[]} onChange={files=>setRevision(files[0])}/>
-          <button className="primary" disabled={!reply.trim()||!revision} onClick={()=>{update({revision,reply});setNotice('Доработка сохранена в этом браузере.')}}>Сохранить доработку</button>
+          <button className="primary" disabled={!reply.trim()||!revision} onClick={()=>{update({revision,reply,revisionSubmitted:new Date().toISOString()});setNotice('Доработка сохранена.')}}>Сохранить доработку</button>
         </>}
-        {tab==='Решение и XML' && <><h2>Статья принята</h2><p>Учебная выгрузка метаданных статьи.</p><button onClick={()=>download(new Blob([AuthorDocuments.articleXml({...article,id:code(article)})],{type:'application/xml;charset=utf-8'}),code(article)+'.xml')}>Скачать XML</button></>}
+        {tab==='Решение и XML' && accepted && <><h2>{article.status==='Опубликована'?'Статья опубликована':'Статья принята'}</h2><button onClick={()=>download(new Blob([articleXml(article,journal)],{type:'application/xml;charset=utf-8'}),code(article)+'.xml')}>Скачать XML</button></>}
         {notice && <p role="status" className="inset">{notice}</p>}
       </div>
     </div>
@@ -303,14 +365,31 @@ function Entry({edit = false}: {edit?:boolean}) {
 }
 
 function NewEntry() {
-  const [article] = useState(newArticle)
+  const [article] = useState(()=>newArticle(loadAuthorProfile()))
   return <Wizard initial={article}/>
 }
 
 function App() {
+  const location = useLocation()
+  const navigate = useNavigate()
+  const role = location.pathname.split('/')[1]
+  const workspace = role==='editor'||role==='chief'||role==='admin'?role:'author'
   return <>
-    <header className="header"><div className="header-inner"><Link className="brand" to="/">Кабинет автора</Link><nav aria-label="Основное меню"><NavLink to="/" end>Мои статьи</NavLink><NavLink to="/new">Новая статья</NavLink></nav></div></header>
-    <main><Routes><Route path="/" element={<Dashboard/>}/><Route path="/new" element={<NewEntry/>}/><Route path="/edit/:id" element={<Entry edit/>}/><Route path="/article/:id" element={<Entry/>}/><Route path="*" element={<div className="panel"><h1>Страница не найдена</h1><Link to="/">Мои статьи</Link></div>}/></Routes></main>
+    <header className="header"><div className="header-inner">
+      <Link className="brand" to={workspace==='author'?'/':'/'+workspace}>{workspace==='author'?'Кабинет автора':'Редакция журнала'}</Link>
+      {workspace==='author' && <nav aria-label="Основное меню"><NavLink to="/" end>Мои статьи</NavLink><NavLink to="/new">Новая статья</NavLink><NavLink to="/profile">Профиль</NavLink></nav>}
+      <label className="field role-switch"><span>Кабинет</span><select value={workspace} onChange={event=>navigate(event.target.value==='author'?'/':'/'+event.target.value)}>
+        {(['author','editor','chief','admin'] as const).map(value=><option value={value} key={value}>{roles[value]}</option>)}
+      </select></label>
+    </div></header>
+    <main><Suspense fallback={<p role="status">Загрузка кабинета…</p>}><Routes>
+      <Route path="/" element={<Dashboard/>}/><Route path="/new" element={<NewEntry/>}/><Route path="/profile" element={<AuthorProfilePage/>}/>
+      <Route path="/edit/:id" element={<Entry edit/>}/><Route path="/article/:id" element={<Entry/>}/>
+      <Route path="/editor/:id?" element={<StaffWorkspace key="editor" role="editor"/>}/>
+      <Route path="/chief/:id?" element={<StaffWorkspace key="chief" role="chief"/>}/>
+      <Route path="/admin" element={<StaffWorkspace key="admin" role="admin"/>}/>
+      <Route path="*" element={<div className="panel"><h1>Страница не найдена</h1><Link to="/">Мои статьи</Link></div>}/>
+    </Routes></Suspense></main>
   </>
 }
 createRoot(document.getElementById('root')!).render(<Provider store={store}><HashRouter><App/></HashRouter></Provider>)
